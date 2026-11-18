@@ -1,3 +1,4 @@
+import math
 from dataclasses import replace
 from datetime import timedelta
 
@@ -40,6 +41,35 @@ def test_destination_reach_counts_other_customers_before_the_alert(mk):
     later = mk(500, "out", 45000, counterparty="TITLE", account="ACC4")  # after the alert: not known yet
     hist = History([*txns, later])
     assert hist.other_payers_before("TITLE", "ACC1", evidence[-1].ts) == 2  # ACC2, ACC3; not ACC1 or ACC4
+
+
+def _times_paid_source(txns, evidence):
+    """times_paid_source_before for the scene's pass-through alert."""
+    return features(_alert(PASS_THROUGH, evidence), History(sorted(txns, key=lambda t: t.ts)))[-1]
+
+
+def test_source_of_funds_counts_what_the_customer_paid_in(mk):
+    txns, evidence = _home_purchase_scene(mk)
+    savings = [mk(-140, "out", 1200, "ach", "BRK"), mk(-20, "out", 900, "ach", "BRK")]  # saving into the brokerage
+    assert _times_paid_source([*savings, *txns], evidence) == pytest.approx(math.log1p(2))
+
+
+def test_receiving_from_a_source_first_doesnt_make_it_your_own_money(mk):
+    """Seasoning a source with a few small transfers in is cheap; it must not look like savings."""
+    txns, evidence = _home_purchase_scene(mk)
+    seasoning = [mk(-48, "in", 500, "ach", "BRK"), mk(-24, "in", 700, "ach", "BRK")]
+    assert _times_paid_source([*seasoning, *txns], evidence) == 0
+
+
+def test_a_stranger_source_has_no_history(mk):
+    txns, evidence = _home_purchase_scene(mk)
+    assert _times_paid_source(txns, evidence) == 0
+
+
+def test_source_history_stops_at_the_wire(mk):
+    txns, evidence = _home_purchase_scene(mk)
+    after = mk(300, "out", 2000, "ach", "BRK")  # paying the brokerage after the purchase tells us nothing then
+    assert _times_paid_source([*txns, after], evidence) == 0
 
 
 def test_structuring_history_only_looks_back_30_days(mk):

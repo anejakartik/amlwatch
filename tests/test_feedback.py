@@ -24,6 +24,36 @@ def test_disguised_cases_look_like_home_purchases():
             assert wires_out == ["TITLE01"]
 
 
+def _home_purchase_sources(data):
+    """For each home purchase, the account and where the big wire in came from."""
+    big_in = {
+        t.account_id: t.counterparty_id for t in data.transactions
+        if t.direction == "in" and t.channel == "wire" and t.amount >= 10_000
+    }
+    return {a: big_in[a] for a, kind in data.lookalikes.items() if kind == "home_purchase"}
+
+
+def test_most_home_buyers_have_paid_into_the_source_before():
+    paid_before = []
+    for seed in (3, 4, 5):
+        data = generate(seed=seed)
+        for acct, src in _home_purchase_sources(data).items():
+            paid_before.append(any(
+                t.account_id == acct and t.counterparty_id == src and t.direction == "out" for t in data.transactions
+            ))
+    assert 0.5 < sum(paid_before) / len(paid_before) < 1.0  # most do; some move money from elsewhere
+
+
+def test_disguised_sources_are_never_paid_only_sometimes_seasoned():
+    data = generate(seed=3, disguised=1.0)
+    for acct, typs in data.truth.items():
+        if "pass_through" in typs:
+            src = next(t.counterparty_id for t in data.transactions
+                       if t.account_id == acct and t.direction == "in" and t.channel == "wire")
+            assert not any(t.account_id == acct and t.counterparty_id == src and t.direction == "out"
+                           for t in data.transactions)
+
+
 @pytest.fixture(scope="module")
 def small_world():
     """A cut-down version of the README run: smaller start model, fewer months, fewer seeds."""

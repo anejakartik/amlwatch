@@ -36,9 +36,18 @@ class Dataset:
 
 
 class _Builder:
-    def __init__(self, rng: random.Random):
+    def __init__(self, rng: random.Random, seed: int = 0):
         self.rng = rng
+        self.seed = seed
         self.txns: list[Transaction] = []
+
+    def side_rng(self, account: str, purpose: str) -> random.Random:
+        """A separate random stream for detail added after v0.4.
+
+        Drawing it from `rng` would shift every later draw and change every dataset; a
+        stream keyed on (seed, account, purpose) adds transactions without moving anything else.
+        """
+        return random.Random(f"{self.seed}/{account}/{purpose}")
 
     def add(self, ts, account, counterparty, direction, amount, channel):
         self.txns.append(
@@ -100,13 +109,20 @@ def _disguised_pass_through(b: _Builder, account: str, days: int) -> None:
 
     Launderers adapt to whatever gets them through, and buying property is a well-known
     way to move money. Once alerts shaped like home purchases are being suppressed, this
-    is the shape to use. Only the source of the funds differs, and the features don't see it.
+    is the shape to use. Only the source of the funds differs: a buyer's down payment comes
+    back from a brokerage they've been paying into, a launderer's from a stranger. Some
+    launderers season the source with a few small transfers in first, so it isn't brand new.
     """
     rng = b.rng
     start = rng.uniform(5, days - 4)
     amount = rng.uniform(30000, 90000)
-    b.add(b.at(start), account, f"SRC{rng.randint(1, 999):03d}", "in", amount, "wire")
+    source = f"SRC{rng.randint(1, 999):03d}"
+    b.add(b.at(start), account, source, "in", amount, "wire")
     b.add(b.at(start + rng.uniform(0.6, 1.8)), account, "TITLE01", "out", amount * rng.uniform(0.92, 0.99), "wire")
+    side = b.side_rng(account, "seasoning")
+    if side.random() < 0.3:  # some season the source first, so it isn't a stranger when the big wire lands
+        for _ in range(side.randint(1, 3)):
+            b.add(b.at(side.uniform(0, start - 0.5)), account, source, "in", side.uniform(200, 1500), "ach")
 
 
 def _fan_in(b: _Builder, account: str, days: int) -> None:
@@ -124,8 +140,15 @@ def _home_purchase(b: _Builder, account: str, days: int) -> None:
     rng = b.rng
     start = rng.uniform(5, days - 4)
     amount = rng.uniform(30000, 90000)
-    b.add(b.at(start), account, f"BRK{rng.randint(1, 99):02d}", "in", amount, "wire")  # from own brokerage
+    brokerage = f"BRK{rng.randint(1, 99):02d}"
+    b.add(b.at(start), account, brokerage, "in", amount, "wire")  # from own brokerage
     b.add(b.at(start + rng.uniform(0.5, 1.8)), account, "TITLE01", "out", amount * rng.uniform(0.9, 0.99), "wire")
+    # The buyer has been saving into that brokerage, so the bank has seen them pay it before.
+    # A quarter move the money from an account elsewhere that this bank has no history with.
+    side = b.side_rng(account, "funding")
+    if side.random() < 0.75:
+        for _ in range(side.randint(1, 4)):
+            b.add(b.at(side.uniform(0, start - 0.5)), account, brokerage, "out", side.uniform(300, 2500), "ach")
 
 
 def _small_business(b: _Builder, account: str, days: int) -> None:
@@ -151,7 +174,7 @@ def generate(
     existing dataset and number is unchanged.
     """
     rng = random.Random(seed)
-    b = _Builder(rng)
+    b = _Builder(rng, seed)
     truth: dict[str, set[str]] = {}
     lookalikes: dict[str, str] = {}
     injectors = {STRUCTURING: _structuring, PASS_THROUGH: _pass_through, FAN_IN: _fan_in}

@@ -30,7 +30,10 @@ LOOKBACK = timedelta(days=30)
 
 FEATURE_NAMES = {
     STRUCTURING: ["prior_cash_deposits_30d", "deposits_in_pattern", "total_over_ctr"],
-    PASS_THROUGH: ["out_legs", "dest_paid_by_other_customers", "days_to_first_out", "out_ratio"],
+    PASS_THROUGH: [
+        "out_legs", "dest_paid_by_other_customers", "days_to_first_out", "out_ratio",
+        "times_paid_source_before",
+    ],
     FAN_IN: ["prior_distinct_senders_30d", "distinct_senders", "mean_amount_k"],
 }
 
@@ -71,6 +74,12 @@ class History:
         ts = self._ts.get(account, [])
         return self.by_account.get(account, [])[bisect_left(ts, start):bisect_left(ts, end)]
 
+    def with_counterparty_before(self, account: str, counterparty: str, when) -> list[Transaction]:
+        """The account's transactions with `counterparty`, either direction, strictly before `when`."""
+        ts = self._ts.get(account, [])
+        before = self.by_account.get(account, [])[:bisect_left(ts, when)]
+        return [t for t in before if t.counterparty_id == counterparty]
+
     def other_payers_before(self, recipient: str, account: str, when) -> int:
         """How many customers other than `account` paid `recipient` before `when`."""
         return sum(1 for ts, acct in self._payers.get(recipient, []) if ts < when and acct != account)
@@ -88,7 +97,13 @@ def features(alert: Alert, hist: History) -> list[float]:
         anchor, outs = ev[0], [t for t in ev if t.direction == "out"]
         reach = max(hist.other_payers_before(t.counterparty_id, alert.account_id, alert.detected_at) for t in outs)
         days_to_out = (outs[0].ts - anchor.ts).total_seconds() / 86_400
-        return [len(outs), math.log1p(reach), days_to_out, sum(t.amount for t in outs) / anchor.amount]
+        # source of funds: has the customer been paying this source (their own savings coming
+        # back), or is it a stranger? Money received from it before doesn't count: a launderer can
+        # season a source with a few small transfers in, but paying into it costs them real money.
+        seen = hist.with_counterparty_before(alert.account_id, anchor.counterparty_id, anchor.ts)
+        paid = sum(1 for t in seen if t.direction == "out")
+        out_ratio = sum(t.amount for t in outs) / anchor.amount
+        return [len(outs), math.log1p(reach), days_to_out, out_ratio, math.log1p(paid)]
     if alert.typology == FAN_IN:
         prior = hist.account_between(alert.account_id, first - LOOKBACK, first)
         prior_senders = {t.counterparty_id for t in prior if t.direction == "in" and t.channel != "cash"}

@@ -27,20 +27,20 @@ python demo.py
 ```
 
 ```
-Detection over 6 synthetic datasets (155,605 transactions, scored per account)
+Detection over 6 synthetic datasets (155,690 transactions, scored per account)
 
 typology       injected  alerts  recall  precision  FPs on look-alikes
 structuring          46      70    1.00       0.66          24 of 24
 pass_through         44      88    1.00       0.50          44 of 44
 fan_in               41      86    1.00       0.48          45 of 45
 
-Triage on the same datasets, per alert (fitted on seeds 11-15, margin 0.15 from 16-20)
+Triage on the same datasets, per alert (fitted on seeds 11-15, margin 0.00 from 16-20)
 
 typology        alerts  kept  real cases kept       precision
-structuring         74    53         46 of 46     0.62 -> 0.87
-pass_through        88    47         43 of 44     0.50 -> 0.92
-fan_in             245    57         41 of 41     0.17 -> 0.72
-all                407   157        130 of 131    61% fewer alerts
+structuring         74    52         45 of 46     0.62 -> 0.86
+pass_through        88    44         43 of 44     0.50 -> 0.98
+fan_in             245    56         41 of 41     0.17 -> 0.73
+all                407   152        129 of 131    63% fewer alerts
 
 Streamed the same datasets through the live path: 407 of 407 alerts got exactly the features the offline numbers above were computed from
 ```
@@ -88,7 +88,7 @@ alert outcomes. Here the generator's ground truth stands in for investigator dis
 | Typology | Features |
 | --- | --- |
 | `structuring` | cash deposits in the 30 days before the pattern, deposits in the pattern, total vs. the CTR threshold |
-| `pass_through` | number of outbound legs, how many *other* customers had already paid the destination, days to the first outbound, out/in ratio |
+| `pass_through` | number of outbound legs, how many *other* customers had already paid the destination, days to the first outbound, out/in ratio; since v0.5, how many times the customer had paid *into* the source before |
 | `fan_in` | distinct senders in the 30 days before the burst, distinct senders in the burst, mean amount |
 
 The synthetic counterparties are named by kind (`TITLE01`, `BRK..`, `CUS..`), so a model allowed to
@@ -101,7 +101,8 @@ the model was fitted on. So the margin below it is picked on a separate validati
 that keeps every real validation case), and the numbers above come from a third set of seeds the
 model never saw. Fit on 11-15, margin from 16-20, report on the demo's seeds.
 
-**What it gets right, and what it can't do.**
+**What it gets right, and what it can't do.** (The bullets below describe the v0.2 model, which
+kept 130 of 131. What changed in v0.5, and why it now keeps 129, is under v0.5 below.)
 
 - Precision is scored **per alert**, because that's the investigator's workload. Per alert, fan-in
   precision before triage was 0.17, not the 0.48 per-account figure above, because a small
@@ -138,19 +139,20 @@ looks one day ahead and checks that the parity check catches it.
 
 ```json
 {
-  "model_version": "triage-2da74865b6e0",
+  "model_version": "triage-8847065b49ed",
   "queued": false,
-  "score": 0.0938,
-  "threshold": 0.1847,
-  "reason": "suppressed: score 0.094 < threshold 0.185; biggest push down: days_to_first_out",
-  "features": {"out_legs": 1.0, "dest_paid_by_other_customers": 0.0,
-               "days_to_first_out": 1.391, "out_ratio": 0.922},
-  "contributions": {"days_to_first_out": -1.863, "out_legs": -1.262,
-                    "out_ratio": -0.823, "dest_paid_by_other_customers": 1.117}
+  "score": 0.0434,
+  "threshold": 0.5198,
+  "reason": "suppressed: score 0.043 < threshold 0.520; biggest push down: times_paid_source_before",
+  "features": {"out_legs": 1, "dest_paid_by_other_customers": 0.0, "days_to_first_out": 1.391,
+               "out_ratio": 0.922, "times_paid_source_before": 1.099},
+  "contributions": {"times_paid_source_before": -1.569, "days_to_first_out": -1.45, "out_legs": -0.951,
+                    "out_ratio": -0.355, "dest_paid_by_other_customers": 0.97}
 }
 ```
 
-That one is a home purchase: a single wire out, 1.4 days after the money arrived. The model version is
+That one is a home purchase: a single wire out, 1.4 days after the money arrived, from a brokerage the
+customer had paid into twice before (`times_paid_source_before` is log(1 + count)). The model version is
 a hash of the model's parameters, so a version names exactly one model. `Triage.replay(decision)`
 recomputes the score from the logged inputs, and refuses if the decision came from a different
 version. A model file whose feature list doesn't match what the code computes is refused at load.
@@ -162,10 +164,13 @@ model file fails CI.
 **Suppressed alerts are sampled, not deleted.** In production there's no ground truth to score
 against, so the only way to learn what triage hides is to have people review a random sample of what
 it suppressed ("below-the-line" testing). `GET /suppressed/sample?n=&seed=` draws one, reproducibly.
-The sample size matters: on the demo seeds triage hid 250 alerts, one of them real, so a 10% sample has
-about a 1 in 10 chance of finding it. How much to sample is a risk decision, not an engineering one.
+The sample size matters: on the demo seeds triage hides 255 alerts, two of them real, so a 10% sample
+has about a 1 in 5 chance of finding either. How much to sample is a risk decision, not an engineering one.
 
 ## Retraining on investigator decisions (v0.4)
+
+The numbers in this section are v0.4's, before the source-of-funds features; `git checkout v0.4.0`
+reproduces them. v0.5 below reruns the same experiment.
 
 In production the only labels are what investigators decide, and they only see what triage
 queued. A model retrained on those labels is learning from its own filter: a laundering pattern
@@ -206,6 +211,59 @@ The API records those labels. `POST /alerts/{id}/disposition` stores an investig
 the model version they were looking at and **which population it came from**: the queue, or
 below-the-line review of a suppressed alert. `/metrics` turns the below-the-line labels into an
 estimate of what triage is missing.
+
+## Source of funds (v0.5)
+
+v0.4 ended with the disguised cases caught, but at a price: they look like home purchases, so the
+model queued real home purchases too, 195 alerts instead of 140. What actually differs is where the
+money came from. A buyer's down payment comes back from a brokerage they've been paying into; a
+launderer's arrives from a stranger.
+
+The generator now gives three in four home buyers that history (a few transfers into the brokerage
+before the purchase; the rest move money in from a bank this one has never seen), and 30% of
+disguised launderers season their source with one to three small transfers *in* before the big
+wire. Those extra transactions come from a separate random stream, so no existing transaction
+changes: with v0.4's features every v0.4 number reproduces exactly, and the shipped v0.4 model
+retrains to the same version hash.
+
+Triage gets one new pass-through feature: how many times the customer had paid *into* the source
+before the money came back. Rerunning `python -m amlwatch.feedback`:
+
+| | v0.4: caught (of 45) | v0.4: alerts | v0.5: caught (of 45) | v0.5: alerts |
+| --- | --- | --- | --- | --- |
+| Shipped model, never retrained | 24 | 140 | 24 | 135 |
+| Queue only, after 6 months | 27 | 141 | 26 | 134 |
+| Queue + 10% sample, after 1 month | 43 | 190 | 45 | 164 |
+| Same, after 2 months | 45 | 195 | 45 | 162 |
+
+- **Catching the disguised cases now costs 33 fewer alerts** (162 instead of 195). Across three
+  sampling seeds, v0.5 caught all 45 by month 2 every time, at 161–162 alerts; v0.4 also caught all
+  45, at 190–195.
+- **The feature I almost shipped could be gamed.** The first version also used how long the customer
+  had known the source, counting transfers in either direction. Launderers who seasoned their source
+  looked like long-standing relationships, and on two of three sampling seeds retraining stalled at
+  40 of 45. Money *received* from a source is cheap to fake; money *paid into* it isn't. Dropping the
+  first feature fixed it.
+- **Retraining on the queue alone is still stuck** (26 of 45 after six months). Better features don't
+  help a model learn about cases nobody reviews.
+- **The remaining disguised-case cost is honest buyers with no history.** One in four buyers moves the
+  money from another bank, and to these features they look exactly like a launderer. Telling them
+  apart needs data this generator doesn't have, such as whether the source is a registered institution.
+- **The textbook weighting no longer lags** (44 of 45 after month 1, 45 by month 3; v0.4: 38, then 45
+  by month 4), probably because with most honest buyers separated there are fewer legitimate
+  look-alikes in the sample for the 10× weight to inflate.
+- **The month-1 estimate overshot:** the sample found 6 real cases in 25, which scales to 67 hidden;
+  the true number was 24. One month of a 10% sample is a wide estimate.
+
+**What it cost elsewhere.** The demo's triage line went from 130 of 131 real cases kept to 129. The
+structuring model didn't change; its threshold did. The margin is one number shared by every
+typology, picked as the smallest that keeps every real validation case. In v0.4 a low-scoring
+pass-through case forced it to 0.15, and structuring got that cushion for free. With source of funds
+that pass-through case scores higher, the margin drops to 0.00, and one structuring case on the demo
+seeds falls just under. Setting it back to 0.15 by hand would keep 131 of 131 here, but that's tuning
+on the test set. The real problem is that five validation seeds are too few to set a recall-first
+threshold: on fresh seeds 26-30, v0.4 misses 2 of 138 real cases and v0.5 misses 4. That's next on the
+roadmap.
 
 ## The narrative contract
 
@@ -261,13 +319,18 @@ against a fake client, the API, and triage (features never read counterparty nam
 other customers and only the past, the threshold keeps every real training case, a held-out run,
 live/offline feature parity, a planted look-ahead feature that parity must catch, decision replay,
 and the shipped model matching its training recipe), and the retraining loop (queue-only retraining
-never reviews what it hides; retraining with a below-the-line sample catches more).
+never reviews what it hides; retraining with a below-the-line sample catches more), and source of funds
+(only money the customer paid in counts, seasoning a source with transfers in doesn't, nothing after
+the wire is read, and most generated buyers have a funding history while launderers never do).
 
 ## Roadmap
 
 - Scheduled retraining from recorded dispositions, with the new model shadow-scored against the
   current one before it's promoted.
-- Source-of-funds features, so a disguised pass-through stops looking like a home purchase.
+- Counterparty registration data, to separate the last disguised cases from home buyers who moved money
+  in from a bank this one has no history with.
+- A recall check on fresh seeds before a model ships: the margin comes from five validation seeds, which
+  is too few to find the lowest-scoring real case reliably.
 - Bounded state: the live history keeps every transaction; it only needs about 33 days per account.
 - Counterparty features beyond reach: registered-business flag, account age, linked accounts.
 - Kafka consumer in front of `Monitor.ingest` and durable alert storage (Postgres).
