@@ -14,7 +14,12 @@ from .monitor import Monitor
 from .triage import Example, History, Triage, features
 
 FIT_SEEDS = range(11, 16)
-VAL_SEEDS = range(16, 21)
+# 40 validation seeds, not 5: the margin is set by the lowest-scoring real case in validation,
+# and five seeds (~100 real cases) rarely contain one. 26-30 are left out because earlier
+# READMEs reported on them as fresh seeds.
+VAL_SEEDS = [*range(16, 26), *range(31, 61)]
+# Never used to fit or calibrate: the recall check before a model ships.
+CHECK_SEEDS = range(300, 320)
 
 
 def score(alerts: list[Alert], data: Dataset) -> dict:
@@ -77,7 +82,7 @@ def triage_report(fit_seeds, val_seeds, test_seeds) -> tuple[Triage, dict]:
 
 
 def train_triage() -> Triage:
-    """The shipped model: fitted on seeds 11-15, margin picked on 16-20. Never sees the demo seeds."""
+    """The shipped model: fitted on seeds 11-15, margin picked on VAL_SEEDS. Never sees the demo seeds."""
     return Triage().fit(labelled_alerts(FIT_SEEDS)).calibrate(labelled_alerts(VAL_SEEDS))
 
 
@@ -103,3 +108,13 @@ def online_parity(seeds) -> tuple[int, list[str]]:
                 if features(a, live) != features(a, offline):
                     mismatched.append(f"seed {seed}: {a.alert_id}")
     return checked, mismatched
+
+
+def recall_check(triage: Triage, seeds=CHECK_SEEDS) -> tuple[int, int]:
+    """(real cases missed, real cases) on seeds the model was neither fitted nor calibrated on.
+
+    Keeping every real validation case only bounds the miss rate: with none missed out of
+    n, the 95% upper bound is about 3/n. This measures it instead.
+    """
+    rows = [triage.keep(a, h) for a, h, real in labelled_alerts(seeds) if real]
+    return len(rows) - sum(rows), len(rows)

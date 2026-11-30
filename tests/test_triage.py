@@ -6,7 +6,7 @@ import pytest
 
 from amlwatch import evaluate as evaluate_mod
 from amlwatch import triage as triage_mod
-from amlwatch.evaluate import labelled_alerts, online_parity, train_triage, triage_report
+from amlwatch.evaluate import labelled_alerts, online_parity, recall_check, train_triage, triage_report
 from amlwatch.models import PASS_THROUGH, STRUCTURING, Alert
 from amlwatch.train import MODEL_PATH
 from amlwatch.triage import History, LogReg, Triage, features
@@ -165,3 +165,12 @@ def test_model_trained_on_other_features_is_refused():
     d["typologies"][PASS_THROUGH]["features"] = ["out_legs"]
     with pytest.raises(ValueError, match="was trained on"):
         Triage.from_dict(d)
+
+
+def test_shipped_model_passes_the_recall_check():
+    # The margin keeps every real validation case, which only bounds the miss rate.
+    # Seeds 300-319 were never fitted or calibrated on. v0.6 misses 3 of 496 there; the
+    # v0.5 margin (picked on 5 validation seeds) missed 12.
+    missed, real = recall_check(Triage.load(MODEL_PATH))
+    assert real > 400
+    assert missed / real <= 0.01

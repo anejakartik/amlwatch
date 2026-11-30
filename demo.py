@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 
-from amlwatch.evaluate import online_parity, score, triage_report
+from amlwatch.evaluate import CHECK_SEEDS, FIT_SEEDS, VAL_SEEDS, online_parity, recall_check, score, triage_report
 from amlwatch.generator import generate
 from amlwatch.models import STRUCTURING, TYPOLOGIES
 from amlwatch.monitor import Monitor
@@ -40,9 +40,12 @@ def main() -> None:
             f"{t['tp'] / t['alerts']:>11.2f}{t['lookalike_fp']:>12} of {fp}"
         )
 
-    # triage never sees the demo seeds: fitted on 11-15, margin picked on 16-20
-    triage, report = triage_report(range(11, 16), range(16, 21), seeds)
-    print(f"\nTriage on the same datasets, per alert (fitted on seeds 11-15, margin {triage.margin:.2f} from 16-20)\n")
+    # triage never sees the demo seeds: fitted on 11-15, margin picked on 40 validation seeds
+    triage, report = triage_report(FIT_SEEDS, VAL_SEEDS, seeds)
+    print(
+        f"\nTriage on the same datasets, per alert (fitted on seeds 11-15, "
+        f"margin {triage.margin:.2f} from {len(VAL_SEEDS)} validation seeds)\n"
+    )
     print(f"{'typology':<14}{'alerts':>8}{'kept':>6}{'real cases kept':>17}{'precision':>16}")
     tot = {"alerts": 0, "kept": 0, "real": 0, "real_kept": 0}
     for typ, r in report.items():
@@ -53,6 +56,11 @@ def main() -> None:
     print(
         f"{'all':<14}{tot['alerts']:>8}{tot['kept']:>6}{tot['real_kept']:>11} of {tot['real']:<3}"
         f"{'':>4}{1 - tot['kept'] / tot['alerts']:.0%} fewer alerts"
+    )
+    missed, real = recall_check(triage)
+    print(
+        f"Recall check on seeds {CHECK_SEEDS.start}-{CHECK_SEEDS.stop - 1}, never fitted or calibrated on: "
+        f"missed {missed} of {real} real cases"
     )
 
     checked, mismatched = online_parity(seeds)

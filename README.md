@@ -34,13 +34,14 @@ structuring          46      70    1.00       0.66          24 of 24
 pass_through         44      88    1.00       0.50          44 of 44
 fan_in               41      86    1.00       0.48          45 of 45
 
-Triage on the same datasets, per alert (fitted on seeds 11-15, margin 0.00 from 16-20)
+Triage on the same datasets, per alert (fitted on seeds 11-15, margin 0.25 from 40 validation seeds)
 
 typology        alerts  kept  real cases kept       precision
-structuring         74    52         45 of 46     0.62 -> 0.86
-pass_through        88    44         43 of 44     0.50 -> 0.98
-fan_in             245    56         41 of 41     0.17 -> 0.73
-all                407   152        129 of 131    63% fewer alerts
+structuring         74    53         46 of 46     0.62 -> 0.87
+pass_through        88    45         44 of 44     0.50 -> 0.98
+fan_in             245    57         41 of 41     0.17 -> 0.72
+all                407   155        131 of 131    62% fewer alerts
+Recall check on seeds 300-319, never fitted or calibrated on: missed 3 of 496 real cases
 
 Streamed the same datasets through the live path: 407 of 407 alerts got exactly the features the offline numbers above were computed from
 ```
@@ -99,10 +100,11 @@ the features don't change.
 in training. That alone isn't enough: on new data a real case can score a little lower than anything
 the model was fitted on. So the margin below it is picked on a separate validation set (the smallest
 that keeps every real validation case), and the numbers above come from a third set of seeds the
-model never saw. Fit on 11-15, margin from 16-20, report on the demo's seeds.
+model never saw. Fit on 11-15, margin from 40 validation seeds (16-25 and 31-60, since v0.6), report on
+the demo's seeds, then check recall on seeds 300-319 before the model ships.
 
 **What it gets right, and what it can't do.** (The bullets below describe the v0.2 model, which
-kept 130 of 131. What changed in v0.5, and why it now keeps 129, is under v0.5 below.)
+kept 130 of 131. v0.5 dropped to 129 and v0.6 is back to 131; both are explained below.)
 
 - Precision is scored **per alert**, because that's the investigator's workload. Per alert, fan-in
   precision before triage was 0.17, not the 0.48 per-account figure above, because a small
@@ -158,7 +160,7 @@ recomputes the score from the logged inputs, and refuses if the decision came fr
 version. A model file whose feature list doesn't match what the code computes is refused at load.
 
 **The shipped model is reproducible.** `amlwatch/triage_model.json` is what `python -m amlwatch.train`
-writes (fit on seeds 11-15, margin from 16-20), and a test retrains it and compares, so a stale
+writes (fit on seeds 11-15, margin from the validation seeds), and a test retrains it and compares, so a stale
 model file fails CI.
 
 **Suppressed alerts are sampled, not deleted.** In production there's no ground truth to score
@@ -265,6 +267,46 @@ on the test set. The real problem is that five validation seeds are too few to s
 threshold: on fresh seeds 26-30, v0.4 misses 2 of 138 real cases and v0.5 misses 4. That's next on the
 roadmap.
 
+## How many validation seeds? (v0.6)
+
+v0.5 ended with an admission: the threshold margin comes from five validation seeds, and on fresh
+seeds the model missed more real cases than the demo showed. v0.6 measures that instead of guessing.
+
+The margin is picked as the smallest that keeps every real case in validation. That's a promise
+about the validation set, not about new data. With no misses out of *n* real cases, all you can say
+is that the miss rate is probably under about 3/*n* (the "rule of three"). Five seeds hold about 100
+real cases, so "kept every one" allows a miss rate of up to 3%.
+
+The obvious fix was one margin per typology, since the shared margin let structuring ride on a
+cushion that pass-through needed. Four options, scored on 100 seeds nothing was fitted or calibrated
+on (200-299), then confirmed on another 100 (300-399):
+
+| Margin | Validation seeds | Missed, seeds 200-299 | Missed, seeds 300-399 | Alerts kept (300-399) |
+| --- | --- | --- | --- | --- |
+| Shared (v0.5) | 5 | 31 of 2,369 | 36 of 2,474 | 2,752 |
+| Per typology | 5 | 31 of 2,369 | 36 of 2,474 | 2,752 |
+| Per typology | 40 | 8 of 2,369 | 13 of 2,474 | 2,798 |
+| **Shared (v0.6)** | **40** | **4 of 2,369** | **6 of 2,474** | **2,812** |
+
+- **More validation seeds did most of the work.** 40 seeds hold about 320 real cases per typology,
+  enough to contain the low-scoring ones that five seeds missed.
+- **Per-typology margins made it worse.** Structuring kept all 320 of its validation cases at margin
+  0.00, so it got no cushion, and then missed 8 of 862 on seeds 300-399. Zero misses in 320 bounds
+  the miss rate at about 0.9%; it came in at 0.9%. The shared margin (0.25, set by pass-through)
+  happens to cover structuring's tail too.
+- **The cost is about 2% more alerts** (2,812 kept instead of 2,752 on seeds 300-399). On the demo
+  seeds: 155 kept instead of 152, and 131 of 131 real cases instead of 129.
+- **Retraining is a little more expensive.** With the wider margin, queue + 10% sample still catches all
+  45 disguised cases by month 2, at 170 alerts (v0.5: 162). Queue-only retraining is still stuck at
+  27-29 of 45.
+- **The shared margin is not a principle.** It works here because pass-through's tail is the widest.
+  A typology with a wider tail would set it for everyone, and a narrower one would get a cushion it
+  doesn't need. A per-typology margin with a stated miss-rate target and a validation set big enough
+  to back it would be the principled version.
+
+`demo.py` now prints a recall check on seeds 300-319, and a test fails if the shipped model misses
+more than 1% there (v0.6: 3 of 496; the v0.5 margin missed 12).
+
 ## The narrative contract
 
 A draft is `ready` only if `validate()` passes every sentence:
@@ -321,7 +363,9 @@ live/offline feature parity, a planted look-ahead feature that parity must catch
 and the shipped model matching its training recipe), and the retraining loop (queue-only retraining
 never reviews what it hides; retraining with a below-the-line sample catches more), and source of funds
 (only money the customer paid in counts, seasoning a source with transfers in doesn't, nothing after
-the wire is read, and most generated buyers have a funding history while launderers never do).
+the wire is read, and most generated buyers have a funding history while launderers never do), and a
+recall check: the shipped model misses at most 1% of real cases on seeds it was never fitted or
+calibrated on.
 
 ## Roadmap
 
@@ -329,8 +373,6 @@ the wire is read, and most generated buyers have a funding history while launder
   current one before it's promoted.
 - Counterparty registration data, to separate the last disguised cases from home buyers who moved money
   in from a bank this one has no history with.
-- A recall check on fresh seeds before a model ships: the margin comes from five validation seeds, which
-  is too few to find the lowest-scoring real case reliably.
 - Bounded state: the live history keeps every transaction; it only needs about 33 days per account.
 - Counterparty features beyond reach: registered-business flag, account age, linked accounts.
 - Kafka consumer in front of `Monitor.ingest` and durable alert storage (Postgres).
