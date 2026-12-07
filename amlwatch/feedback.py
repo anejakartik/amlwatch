@@ -18,11 +18,13 @@ from dataclasses import dataclass
 
 from .evaluate import FIT_SEEDS, labelled_alerts, train_triage
 from .generator import generate
-from .models import PASS_THROUGH
+from .models import PASS_THROUGH, Alert
 from .monitor import Monitor
+from .promote import PromotionCheck, check_promotion
 from .triage import Example, History, Triage
 
 POLICIES = ("no_retrain", "queue_only", "queue_and_sample", "queue_and_sample_weighted")
+MISLABELS = ("backlog", "shortcut")
 
 
 def labelled(seeds, disguised: float) -> list[Example]:
@@ -48,11 +50,18 @@ class Month:
     test_pass_through: int
     test_queued: int
     test_alerts: int
+    closed_wrongly: int = 0  # real cases investigators closed as not suspicious this month
+    promoted: bool = True  # whether this month's retrain went live
+    check: PromotionCheck | None = None
 
     @property
     def estimated_suppressed_real(self) -> float | None:
         """What the bank can actually know: scale the sample's hit rate up to everything suppressed."""
         return self.sampled_real / self.sampled * self.suppressed if self.sampled else None
+
+
+def _one_wire_out(a: Alert, h: History) -> bool:
+    return sum(1 for i in a.evidence if h.by_id[i].direction == "out") == 1
 
 
 def _score(model: Triage, test: list[Example]) -> tuple[int, int, int, int, int]:
@@ -78,6 +87,10 @@ def simulate(
     sample_seed: int = 0,
     start: Triage | None = None,
     initial: list[Example] | None = None,
+    window: int | None = None,
+    mislabel: str | None = None,
+    mislabel_from: int = 3,
+    gate: float | None = None,
 ) -> list[Month]:
     """Run `months` rounds of: triage decides, investigators label, retrain.
 
@@ -85,35 +98,71 @@ def simulate(
     policy is `queue_only`, a `sample_rate` random sample of suppressed alerts. The weighted
     policy counts each sampled alert 1/sample_rate times, the textbook correction for
     sampling. The threshold margin stays at the shipped model's value throughout.
+
+    `window` retrains on only the last `window` months of dispositions instead of everything
+    since launch. `mislabel` corrupts what investigators decide on queued alerts: "backlog"
+    closes half the real pass-through alerts unreviewed in months `mislabel_from` and the
+    one after; "shortcut" closes every real one-wire pass-through alert as a home purchase
+    from month `mislabel_from` on. The below-the-line sample is reviewed correctly. With
+    `gate`, a retrain goes live only if it passes `check_promotion` at that tolerance against
+    every alert confirmed as suspicious before the month.
     """
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {POLICIES}")
+    if mislabel not in (None, *MISLABELS):
+        raise ValueError(f"mislabel must be one of {MISLABELS}")
     model = start or train_triage()
     margin = model.margin
     pool = list(initial) if initial is not None else labelled_alerts(FIT_SEEDS)  # what the shipped model learned from
     weights = [1.0] * len(pool)
+    batches: list[list[tuple[Example, float]]] = []  # each month's dispositions, for `window`
+    confirmed = [(a, h) for a, h, real in pool if real]
     test = labelled(test_seeds, disguised)
     rng = random.Random(sample_seed)
+    label_rng = random.Random(1)
     out: list[Month] = []
     for m in range(months):
         month = labelled(range(100 + seeds_per_month * m, 100 + seeds_per_month * (m + 1)), disguised)
-        suppressed = suppressed_real = sampled = sampled_real = 0
+        suppressed = suppressed_real = sampled = sampled_real = wrong = 0
+        batch: list[tuple[Example, float]] = []
         for a, h, real in month:
             if model.keep(a, h):
-                pool.append((a, h, real))
-                weights.append(1.0)
+                label = real
+                if real and a.typology == PASS_THROUGH and mislabel and m + 1 >= mislabel_from:
+                    shortcut = mislabel == "shortcut" and _one_wire_out(a, h)
+                    backlog = mislabel == "backlog" and m + 1 < mislabel_from + 2 and label_rng.random() < 0.5
+                    label = not (shortcut or backlog)
+                wrong += real and not label
+                batch.append(((a, h, label), 1.0))
                 continue
             suppressed += 1
             suppressed_real += real
             if policy in ("queue_and_sample", "queue_and_sample_weighted") and rng.random() < sample_rate:
                 sampled += 1
                 sampled_real += real
-                pool.append((a, h, real))
-                weights.append(1 / sample_rate if policy == "queue_and_sample_weighted" else 1.0)
+                batch.append(((a, h, real), 1 / sample_rate if policy == "queue_and_sample_weighted" else 1.0))
+        batches.append(batch)
+        for e, w in batch:
+            pool.append(e)
+            weights.append(w)
+        promoted, check = True, None
         if policy != "no_retrain":
-            model = Triage().fit(pool, weights)
-            model.margin = margin
-        out.append(Month(m + 1, suppressed, suppressed_real, sampled, sampled_real, *_score(model, test), len(test)))
+            if window:
+                recent = [ew for b in batches[-window:] for ew in b]
+                candidate = Triage().fit([e for e, _ in recent], [w for _, w in recent])
+            else:
+                candidate = Triage().fit(pool, weights)
+            candidate.margin = margin
+            if gate is not None:
+                check = check_promotion(model, candidate, confirmed, gate)
+                promoted = check.promote
+            if promoted:
+                model = candidate
+        confirmed.extend((a, h) for (a, h, label), _ in batch if label)
+        out.append(Month(
+            m + 1, suppressed, suppressed_real, sampled, sampled_real, *_score(model, test), len(test),
+            wrong, promoted, check,
+        ))
     return out
 
 

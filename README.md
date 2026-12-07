@@ -307,6 +307,57 @@ on (200-299), then confirmed on another 100 (300-399):
 `demo.py` now prints a recall check on seeds 300-319, and a test fails if the shipped model misses
 more than 1% there (v0.6: 3 of 496; the v0.5 margin missed 12).
 
+## Promotion gate (v0.7)
+
+v0.4 retrains on whatever investigators decide. That assumes their decisions are right. v0.7 asks
+what happens when they're systematically wrong, and adds a check before a retrained model goes live.
+
+Two ways investigators get it wrong, replayed month by month with queue + 10% sample retraining on
+the **last two months** of dispositions (a rolling window, as a scheduled retraining job would use):
+
+- **backlog:** in months 3-4, half of the real pass-through alerts in the queue are closed
+  unreviewed. Random errors.
+- **shortcut:** from month 3, every pass-through alert with one wire out is closed as a home
+  purchase. A rule of thumb, applied consistently, that happens to be exactly how the disguised cases
+  look.
+
+Pass-through cases caught on the demo seeds (`python -m amlwatch.promote`):
+
+| Month | Backlog, always promote | Shortcut, always promote | Shortcut, gated |
+| --- | --- | --- | --- |
+| 2 | 45 of 45 | 45 of 45 | 45 of 45 |
+| 3 | 45 of 45 | 45 of 45 | 45 of 45 |
+| 4 | 45 of 45 | **14 of 45** | 45 of 45 (blocked) |
+| 5 | 45 of 45 | 41 of 45 | 45 of 45 (blocked) |
+| 6 | 45 of 45 | 39 of 45 | 45 of 45 (blocked) |
+| 7 | 45 of 45 | **14 of 45** | 45 of 45 (blocked) |
+| 8 | 45 of 45 | 26 of 45 | 45 of 45 (blocked) |
+
+- **Random errors wash out.** 40 real cases closed wrongly in the backlog changed nothing: the
+  threshold sits at the lowest-scoring real case in training, and one correct label is enough to hold it.
+  Retraining on everything since launch (the v0.4 setup) shrugged off the shortcut too, for the same reason.
+- **A consistent shortcut doesn't, once the window forgets.** Month 3 still trained on month 2's
+  correct labels. By month 4 the window held only shortcut closures, and the retrained model learned
+  that one wire to a title company means a home purchase.
+- **The below-the-line sample can't catch it.** The sample reviews what triage suppressed; these
+  alerts were queued, and the mistake was made on the queue. It only helps after the broken model
+  starts suppressing them (month 5), and then the shortcut breaks it again.
+- **The gate keeps what the window drops.** Every alert investigators ever confirmed as suspicious
+  goes into a regression set. A candidate may miss at most 1% of that set more than the live model
+  does (`amlwatch.promote.check_promotion`). The month-4 candidate would have dropped 41 of 453
+  confirmed cases, all pass-through, and was blocked; so was every later one.
+
+What the gate doesn't do:
+
+- **It protects the model, not the decisions.** Investigators kept closing real cases (16 to 30 a
+  month) while the gate held. A blocked promotion is a signal for QA to look at the closures, and
+  the report says which typology the candidate stopped catching.
+- **The tolerance is a choice.** With zero tolerance the gate also blocked healthy retrains in the
+  backlog run, over 1 to 5 of 549-910 confirmed cases. 1% let those through and still blocked the
+  shortcut by a wide margin. A real deployment would set it from a stated miss-rate budget.
+- **The regression set only holds what was confirmed.** A pattern investigators have always waved
+  through never enters it.
+
 ## The narrative contract
 
 A draft is `ready` only if `validate()` passes every sentence:
@@ -365,12 +416,14 @@ never reviews what it hides; retraining with a below-the-line sample catches mor
 (only money the customer paid in counts, seasoning a source with transfers in doesn't, nothing after
 the wire is read, and most generated buyers have a funding history while launderers never do), and a
 recall check: the shipped model misses at most 1% of real cases on seeds it was never fitted or
-calibrated on.
+calibrated on, and the promotion gate (an identical candidate is promoted, one that stops queueing a
+typology is blocked, the tolerance admits a small slip, and in a cut-down shortcut run the gated model
+keeps catching what the ungated one drops).
 
 ## Roadmap
 
-- Scheduled retraining from recorded dispositions, with the new model shadow-scored against the
-  current one before it's promoted.
+- Scheduled retraining job that runs the promotion gate, shadow-scores the candidate on live alerts,
+  and routes blocked promotions to QA with the closures behind them.
 - Counterparty registration data, to separate the last disguised cases from home buyers who moved money
   in from a bank this one has no history with.
 - Bounded state: the live history keeps every transaction; it only needs about 33 days per account.
