@@ -20,13 +20,16 @@ import hashlib
 import json
 import math
 from bisect import bisect_left
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import timedelta
 
 from .models import FAN_IN, PASS_THROUGH, STRUCTURING, TYPOLOGIES, Alert, Transaction
 
 LOOKBACK = timedelta(days=30)
+# How far back a live History has to hold raw transactions: an alert's evidence can start up to
+# 7 days before it fires (the structuring window), and features look LOOKBACK before that.
+RETAIN = LOOKBACK + timedelta(days=7)
 
 FEATURE_NAMES = {
     STRUCTURING: ["prior_cash_deposits_30d", "deposits_in_pattern", "total_over_ctr"],
@@ -39,15 +42,30 @@ FEATURE_NAMES = {
 
 
 class History:
-    """Append-only index over a transaction stream, queried as of a point in time."""
+    """Index over a transaction stream, queried as of a point in time.
 
-    def __init__(self, txns: list[Transaction] = ()):
+    With `retain` unset it keeps everything, which the offline evaluation needs: it builds one
+    History from a whole dataset and queries it as of each alert. A live stream sets `retain`
+    (normally RETAIN): transactions older than that are dropped, and what features still need
+    from them is kept as counts. The one feature that looks further back than the window is
+    source of funds (has this customer paid that counterparty before, ever), so evicted
+    payments are folded into a per-(account, counterparty) counter. Evidence for alerts that
+    have fired is pinned, so their transactions stay readable after they age out.
+    """
+
+    def __init__(self, txns: list[Transaction] = (), retain: timedelta | None = None):
+        self.retain = retain
         self.by_id: dict[str, Transaction] = {}
         self.by_account: dict[str, list[Transaction]] = defaultdict(list)
         self._ts: dict[str, list] = defaultdict(list)
-        self._first_payment: set[tuple[str, str]] = set()
+        # (account, counterparty) -> payments that have aged out. A key exists once the account has
+        # paid the counterparty at all, so it doubles as the first-payment index for `_payers`.
+        self._paid_evicted: dict[tuple[str, str], int] = {}
         # recipient -> (first time each customer paid them, customer), in time order
         self._payers: dict[str, list[tuple[object, str]]] = defaultdict(list)
+        self._order: deque[Transaction] = deque()  # retained transactions, oldest first
+        self._pinned: set[str] = set()
+        self._horizon = None  # transactions before this have been dropped
         self._last_ts = None
         for t in txns:
             self.add(t)
@@ -65,20 +83,50 @@ class History:
         self.by_id[t.txn_id] = t
         self.by_account[t.account_id].append(t)
         self._ts[t.account_id].append(t.ts)
-        if t.direction == "out" and (t.counterparty_id, t.account_id) not in self._first_payment:
-            self._first_payment.add((t.counterparty_id, t.account_id))
+        if t.direction == "out" and (t.account_id, t.counterparty_id) not in self._paid_evicted:
+            self._paid_evicted[(t.account_id, t.counterparty_id)] = 0
             self._payers[t.counterparty_id].append((t.ts, t.account_id))
+        if self.retain is not None:
+            self._order.append(t)
+            self._horizon = t.ts - self.retain
+            while self._order[0].ts < self._horizon:
+                self._evict(self._order.popleft())
+
+    def _evict(self, t: Transaction) -> None:
+        acct = self.by_account[t.account_id]
+        del acct[0], self._ts[t.account_id][0]  # time order: the oldest is always first
+        if not acct:
+            del self.by_account[t.account_id], self._ts[t.account_id]
+        if t.txn_id not in self._pinned:
+            del self.by_id[t.txn_id]
+        if t.direction == "out":
+            self._paid_evicted[(t.account_id, t.counterparty_id)] += 1
+
+    def pin(self, txn_ids) -> None:
+        """Keep these transactions readable by id after they age out (an alert's evidence)."""
+        self._pinned.update(txn_ids)
+
+    def __len__(self) -> int:
+        """Raw transactions held, pinned ones included."""
+        return len(self.by_id)
+
+    def _check(self, when) -> None:
+        if self._horizon is not None and when < self._horizon:
+            raise ValueError(f"asked about {when}, but transactions before {self._horizon} were dropped")
 
     def account_between(self, account: str, start, end) -> list[Transaction]:
         """The account's transactions with start <= ts < end."""
+        self._check(start)
         ts = self._ts.get(account, [])
         return self.by_account.get(account, [])[bisect_left(ts, start):bisect_left(ts, end)]
 
-    def with_counterparty_before(self, account: str, counterparty: str, when) -> list[Transaction]:
-        """The account's transactions with `counterparty`, either direction, strictly before `when`."""
+    def payments_before(self, account: str, counterparty: str, when) -> int:
+        """How many times the account paid `counterparty` strictly before `when`, all history."""
+        self._check(when)
         ts = self._ts.get(account, [])
-        before = self.by_account.get(account, [])[:bisect_left(ts, when)]
-        return [t for t in before if t.counterparty_id == counterparty]
+        recent = self.by_account.get(account, [])[:bisect_left(ts, when)]
+        held = sum(1 for t in recent if t.direction == "out" and t.counterparty_id == counterparty)
+        return self._paid_evicted.get((account, counterparty), 0) + held
 
     def other_payers_before(self, recipient: str, account: str, when) -> int:
         """How many customers other than `account` paid `recipient` before `when`."""
@@ -100,8 +148,7 @@ def features(alert: Alert, hist: History) -> list[float]:
         # source of funds: has the customer been paying this source (their own savings coming
         # back), or is it a stranger? Money received from it before doesn't count: a launderer can
         # season a source with a few small transfers in, but paying into it costs them real money.
-        seen = hist.with_counterparty_before(alert.account_id, anchor.counterparty_id, anchor.ts)
-        paid = sum(1 for t in seen if t.direction == "out")
+        paid = hist.payments_before(alert.account_id, anchor.counterparty_id, anchor.ts)
         out_ratio = sum(t.amount for t in outs) / anchor.amount
         return [len(outs), math.log1p(reach), days_to_out, out_ratio, math.log1p(paid)]
     if alert.typology == FAN_IN:

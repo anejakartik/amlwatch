@@ -16,7 +16,7 @@ from .models import TYPOLOGIES, Alert, Transaction
 from .monitor import Monitor
 from .narrative import ClaudeDrafter, draft_narrative, evidence_table
 from .train import MODEL_PATH
-from .triage import Decision, History, Triage
+from .triage import RETAIN, Decision, History, Triage
 
 app = FastAPI(
     title="amlwatch",
@@ -84,7 +84,7 @@ class DispositionOut(DispositionIn):
 class _State:
     def __init__(self):
         self.monitor = Monitor()
-        self.history = History()
+        self.history = History(retain=RETAIN)  # raw transactions age out; see retention.py
         self.triage = Triage.load(os.getenv("AMLWATCH_TRIAGE_MODEL", MODEL_PATH))
         self.decisions: dict[str, Decision] = {}
         self.dispositions: dict[str, DispositionOut] = {}
@@ -98,6 +98,7 @@ class _State:
         self.history.add(txn)
         new = self.monitor.ingest(txn)
         for a in new:
+            self.history.pin(a.evidence)  # the evidence table and draft read these after they age out
             self.decisions[a.alert_id] = self.triage.decide(a, self.history)
         return new
 

@@ -358,6 +358,51 @@ What the gate doesn't do:
 - **The regression set only holds what was confirmed.** A pattern investigators have always waved
   through never enters it.
 
+## Bounded state (v0.8)
+
+The API kept every transaction it ever ingested, so memory grew for as long as it ran. The rules
+look back at most 7 days and the features 30 days before an alert's first transaction, so a live
+`History` only needs the last 37 days (`RETAIN`). v0.8 drops anything older.
+
+Dropping is not quite free. Source of funds (v0.5) asks whether the customer has *ever* paid the
+account the money came from, and a home buyer may have been saving into that brokerage for months.
+So payments that age out are folded into a per-(customer, counterparty) count, and the evidence of
+every alert that has fired is pinned so its evidence table and draft still resolve.
+
+A year of synthetic transactions per seed, streamed through the monitor and the shipped model, with
+every alert's features and decision compared to a run that keeps everything (`python -m amlwatch.retention`):
+
+| 6 seeds x 365 days, 1,476 alerts | Transactions held at the end | Features differ | Decisions differ | Real cases lost |
+| --- | --- | --- | --- | --- |
+| Keep everything | 930,522 | - | - | - |
+| Drop after 37 days | 106,926 | 19 | 2 | 0 |
+| Drop after 37 days + payment counts | 106,926 | **0** | **0** | 0 |
+
+- **A plain time-to-live breaks one feature, quietly.** All 19 changed alerts were legitimate home
+  purchases whose savings payments had aged out. Every one scored higher, closer to a launderer, and
+  2 crossed the threshold into the queue. No error, no failed test, just more false alerts.
+- **With the counts, the bounded run decides all 1,476 alerts exactly as the full one.** A test
+  replays a 150-day stream both ways and fails on any difference.
+
+Memory, seed 7 (tracemalloc, transactions included):
+
+| Days streamed | Keep everything | Bounded | Customer-counterparty relationships |
+| --- | --- | --- | --- |
+| 60 | 10.2 MB | 8.2 MB | 21,226 |
+| 365 | 55.0 MB | 22.6 MB | 99,933 |
+| 730 | 99.4 MB | 29.5 MB | 153,271 |
+
+- **Bounded transactions are not bounded memory.** Raw transactions stay around 16,000-20,000 however
+  long it runs. What still grows is one entry per customer-counterparty pair (the payment count, which
+  also serves as the first-payment index that `reach` already kept), so memory now grows with new
+  relationships, not with time. Most of those pairs are card merchants, which no feature asks about;
+  keying the count only by counterparties that can send a pass-through-sized wire would cut it further.
+- **Queries outside the window fail loudly.** Asking a bounded `History` about time it has dropped
+  raises instead of returning a short answer, so a future feature with a longer lookback can't
+  silently read a truncated history.
+- **The offline evaluation still keeps everything.** It queries each alert as of its own time over a
+  whole dataset, which needs the full history.
+
 ## The narrative contract
 
 A draft is `ready` only if `validate()` passes every sentence:
@@ -384,7 +429,7 @@ uvicorn amlwatch.api:app --port 8000   # seeds the synthetic dataset on startup
 
 | Endpoint | |
 | --- | --- |
-| `POST /transactions` | Ingest a batch in timestamp order; returns any alerts it completes. Out-of-order → 422, duplicate id → 409 |
+| `POST /transactions` | Ingest a batch in timestamp order; returns any alerts it completes. Out-of-order → 422, duplicate id → 409 (ids are remembered for the 37-day window; anything older is out of order anyway) |
 | `GET /queue?limit=` | The investigator queue: alerts triage kept, highest score first |
 | `GET /alerts?typology=&status=queued\|suppressed` | All alerts, each with its triage decision |
 | `GET /alerts/{id}` | Alert with its triage decision and evidence table |
@@ -418,7 +463,10 @@ the wire is read, and most generated buyers have a funding history while launder
 recall check: the shipped model misses at most 1% of real cases on seeds it was never fitted or
 calibrated on, and the promotion gate (an identical candidate is promoted, one that stops queueing a
 typology is blocked, the tolerance admits a small slip, and in a cut-down shortcut run the gated model
-keeps catching what the ungated one drops).
+keeps catching what the ungated one drops), and bounded state (old transactions age out while
+payments to a counterparty are still counted, pinned evidence stays readable, asking about dropped
+time raises, a home buyer who saved 90 days earlier gets the same features, and a 150-day stream
+decides every alert the same as a full history).
 
 ## Roadmap
 
@@ -426,7 +474,8 @@ keeps catching what the ungated one drops).
   and routes blocked promotions to QA with the closures behind them.
 - Counterparty registration data, to separate the last disguised cases from home buyers who moved money
   in from a bank this one has no history with.
-- Bounded state: the live history keeps every transaction; it only needs about 33 days per account.
+- Key the payment counts only by counterparties that send large wires, so card merchants stop
+  costing memory; persist the bounded state so a restart doesn't lose 37 days of context.
 - Counterparty features beyond reach: registered-business flag, account age, linked accounts.
 - Kafka consumer in front of `Monitor.ingest` and durable alert storage (Postgres).
 - More typologies: round-dollar wires, dormant-account reactivation, rapid cross-border movement.
