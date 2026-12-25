@@ -4,19 +4,22 @@ from __future__ import annotations
 
 import os
 import random
+from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from . import __version__
+from . import __version__, snapshot
 from .generator import generate
 from .models import TYPOLOGIES, Alert, Transaction
 from .monitor import Monitor
 from .narrative import ClaudeDrafter, draft_narrative, evidence_table
 from .train import MODEL_PATH
 from .triage import RETAIN, Decision, History, Triage
+
+STATE_PATH = os.getenv("AMLWATCH_STATE_PATH")  # where the live state is saved; unset = memory only
 
 app = FastAPI(
     title="amlwatch",
@@ -102,6 +105,18 @@ class _State:
             self.decisions[a.alert_id] = self.triage.decide(a, self.history)
         return new
 
+    def save(self, path) -> None:
+        snapshot.save(path, self.monitor, self.history, {
+            "decisions": [asdict(d) for d in self.decisions.values()],
+            "dispositions": [d.model_dump(mode="json") for d in self.dispositions.values()],
+        })
+
+    def load(self, path) -> None:
+        """Pick up where a saved state left off: windows, known senders, cooldowns, counts, decisions."""
+        self.monitor, self.history, extra = snapshot.load(path)
+        self.decisions = {d["alert_id"]: Decision(**d) for d in extra.get("decisions", [])}
+        self.dispositions = {d["alert_id"]: DispositionOut(**d) for d in extra.get("dispositions", [])}
+
 
 STATE = _State()
 
@@ -127,10 +142,29 @@ def _with_triage(a: Alert) -> QueuedAlertOut:
 
 @app.on_event("startup")
 def _seed_demo_data() -> None:
-    """Load the synthetic dataset so a fresh deploy has alerts to look at."""
+    """Restore the saved state if there is one; otherwise load the synthetic dataset so a fresh
+    deploy has alerts to look at."""
+    if STATE_PATH and os.path.exists(STATE_PATH):
+        STATE.load(STATE_PATH)
+        return
     if os.getenv("AMLWATCH_SEED_DEMO", "1") == "1" and not STATE.txns:
         for txn in generate(seed=int(os.getenv("AMLWATCH_SEED", "7"))).transactions:
             STATE.ingest(txn)
+
+
+@app.on_event("shutdown")
+def _save_state() -> None:
+    if STATE_PATH:
+        STATE.save(STATE_PATH)
+
+
+@app.post("/admin/snapshot")
+def save_snapshot():
+    """Save the live state now (it is also saved on shutdown). Needs AMLWATCH_STATE_PATH."""
+    if not STATE_PATH:
+        raise HTTPException(409, "AMLWATCH_STATE_PATH is not set")
+    STATE.save(STATE_PATH)
+    return {"path": STATE_PATH, "transactions": len(STATE.txns), "alerts": len(STATE.monitor.alerts)}
 
 
 @app.get("/health")

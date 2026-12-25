@@ -403,6 +403,43 @@ Memory, seed 7 (tracemalloc, transactions included):
 - **The offline evaluation still keeps everything.** It queries each alert as of its own time over a
   whole dataset, which needs the full history.
 
+## Restarts (v0.9)
+
+v0.8 made the live state small. It was still all in memory, so a restart lost it, and it is more
+than 37 days of transactions: the monitor also remembers which senders each account has had before
+(fan-in only counts new ones), when it last raised each typology on each account (the cooldown), and
+how many alerts it has raised (alert ids are numbered from that). History has the payment counts.
+
+v0.9 saves all of it (`snapshot.save`: gzipped JSON, written to a temp file and renamed, so a crash
+mid-write leaves the previous snapshot). The API restores it on startup and saves on shutdown when
+`AMLWATCH_STATE_PATH` is set, with triage decisions and investigator dispositions included.
+
+Six synthetic years, each stopped on day 180 and brought back three ways, every later alert compared
+with a run that never stopped (`python -m amlwatch.restart`):
+
+| Restart on day 180, 6 seeds, 756 alerts after it | Missed | Extra | Decisions differ | Real cases lost | Old alerts raised again | Alert ids reused |
+| --- | --- | --- | --- | --- | --- | --- |
+| Cold: empty state | 68 | 80 (24 queued) | 12 | 1 | 0 | 477 |
+| Replay the last 37 days first | 20 | 22 | 2 | 0 | 112 | 376 |
+| Restore the snapshot | **0** | **0** | **0** | 0 | 0 | **0** |
+
+- **A cold restart is wrong in ways that look normal.** Every regular sender of a small business is
+  new again: 79 fan-in alerts appear that the uninterrupted run never raised, and 66 it did raise are
+  gone or land on a different day. The
+  structuring and pass-through models see no history and queue 12 alerts they would have suppressed,
+  6 of them home purchases. One real structuring case is lost: its deposits fell on both sides of the
+  restart.
+- **Replay is the obvious fix and gets most of the way.** Rewinding the stream 37 days rebuilds every
+  window, so structuring and pass-through come back right. It can't rebuild what is older than the
+  window: senders last seen more than 37 days ago count as new again (20 fan-in alerts move), and two
+  home buyers lose their savings history and are queued, the v0.8 failure again. It also raises 112
+  alerts a second time for activity that had already alerted before the stop.
+- **Both empty restarts reuse alert ids.** Ids count from the monitor's alert list, so after an empty
+  restart `A00001` names a new alert while the old `A00001` is still in a case file.
+- **The snapshot run matches exactly.** A test stops a 150-day stream, restores through JSON, and fails
+  on any difference in alerts, decisions or ids. A year's state (seed 7: 17,201 transactions held, 208
+  alerts) is a 2.1 MB file; saving takes 1.7 s and loading 0.2 s.
+
 ## The narrative contract
 
 A draft is `ready` only if `validate()` passes every sentence:
@@ -438,11 +475,13 @@ uvicorn amlwatch.api:app --port 8000   # seeds the synthetic dataset on startup
 | `POST /alerts/{id}/disposition` | Record an investigator's outcome (`escalated` or `closed`), tagged with its source: queue or below-the-line |
 | `GET /dispositions?source=queue\|below_the_line` | Recorded outcomes |
 | `GET /metrics` | Counts, the triage model version, and below-the-line results with an estimate of missed cases |
+| `POST /admin/snapshot` | Save the live state now (needs `AMLWATCH_STATE_PATH`; it is also saved on shutdown) |
 
 `drafter=claude` uses the official `anthropic` SDK with `ANTHROPIC_API_KEY`. The model defaults to
 `claude-opus-5-5` (override with `AMLWATCH_MODEL`), and server-side refusal fallback is enabled.
-Set `AMLWATCH_SEED_DEMO=0` to start with an empty monitor, and `AMLWATCH_TRIAGE_MODEL` to load a
-different model file.
+Set `AMLWATCH_SEED_DEMO=0` to start with an empty monitor, `AMLWATCH_TRIAGE_MODEL` to load a
+different model file, and `AMLWATCH_STATE_PATH` to restore the saved state on startup (instead of
+seeding) and save it on shutdown.
 
 ## Tests
 
@@ -466,7 +505,9 @@ typology is blocked, the tolerance admits a small slip, and in a cut-down shortc
 keeps catching what the ungated one drops), and bounded state (old transactions age out while
 payments to a counterparty are still counted, pinned evidence stays readable, asking about dropped
 time raises, a home buyer who saved 90 days earlier gets the same features, and a 150-day stream
-decides every alert the same as a full history).
+decides every alert the same as a full history), and restarts (a stream restored from a snapshot
+matches one that never stopped, empty restarts reuse alert ids and replay raises old alerts again,
+known senders and cooldowns survive a save, and the API restores decisions and dispositions).
 
 ## Roadmap
 
@@ -475,7 +516,8 @@ decides every alert the same as a full history).
 - Counterparty registration data, to separate the last disguised cases from home buyers who moved money
   in from a bank this one has no history with.
 - Key the payment counts only by counterparties that send large wires, so card merchants stop
-  costing memory; persist the bounded state so a restart doesn't lose 37 days of context.
+  costing memory; snapshot incrementally (a write-ahead log of transactions since the last snapshot)
+  instead of on shutdown only, so a crash loses nothing.
 - Counterparty features beyond reach: registered-business flag, account age, linked accounts.
 - Kafka consumer in front of `Monitor.ingest` and durable alert storage (Postgres).
 - More typologies: round-dollar wires, dormant-account reactivation, rapid cross-border movement.
